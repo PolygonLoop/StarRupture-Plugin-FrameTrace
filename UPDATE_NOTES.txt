@@ -1,0 +1,4 @@
+Live overlay (Ctrl+F10, starts hidden): fps, frame times, VRAM against its budget, memory, CPU per thread, GPU and VM numbers, and the likely limit.
+Settings A/B: Ctrl+F11 records a 15 s baseline, Ctrl+F12 records 15 s after a change and shows the difference; labels come from GameUserSettings.ini; results in ModLoader\Logs\SettingsLab-*.md.
+Sidecar script (frametrace_sidecar.py, runs on Linux): GPU load, clocks, temperature, power and throttle reasons from nvidia-smi, plus VM steal time and I/O wait.
+Report: stalls grouped by cause, ensure traces named from the PDB (also a named copy of StarRupture.log), the game log around each drop, the busiest log seconds, GPU/VM and A/B sections.

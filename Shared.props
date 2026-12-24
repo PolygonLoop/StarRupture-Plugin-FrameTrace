@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <!-- ============================================================
+       SDK locations. Defaults: the Plugin SDK cloned next to this repo
+       (git clone recursive, so its "StarRupture SDK" submodule comes too).
+       CI overrides both via /p:GameSDKRoot=... /p:PluginSDKInclude=...
+       This plugin compiles no Game-SDK code; the Game-SDK is only read
+       for build_cl.txt (the game build the plugin declares).
+       ============================================================ -->
+  <PropertyGroup>
+    <PluginSDKInclude Condition="'$(PluginSDKInclude)' == ''">$(MSBuildThisFileDirectory)..\StarRupture-Plugin-SDK\include</PluginSDKInclude>
+    <GameSDKRoot Condition="'$(GameSDKRoot)' == ''">$(MSBuildThisFileDirectory)..\StarRupture-Plugin-SDK\StarRupture SDK</GameSDKRoot>
+  </PropertyGroup>
+
+  <!-- Plain Debug / Release name no game target. -->
+  <Target Name="RejectPlainConfiguration" BeforeTargets="PrepareForBuild"
+          Condition="'$(Configuration)' == 'Debug' Or '$(Configuration)' == 'Release'">
+    <Error Text="StarFrameTrace is a client plugin. Build 'Client Release' or 'Client Debug'." />
+  </Target>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Client Debug' Or '$(Configuration)' == 'Client Release'">
+    <StarRuptureSDKConfigDir>$(GameSDKRoot)\Client\</StarRuptureSDKConfigDir>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)' == 'Client Debug' Or '$(Configuration)' == 'Client Release'">
+    <ClCompile>
+      <PreprocessorDefinitions>MODLOADER_CLIENT_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <!-- MODLOADER_BUILD_TAG: injected by CI via /p:ModLoaderBuildTag="vX.Y.Z"; local builds say "dev". -->
+  <ItemDefinitionGroup Condition="'$(ModLoaderBuildTag)' != ''">
+    <ClCompile>
+      <PreprocessorDefinitions>MODLOADER_BUILD_TAG="$(ModLoaderBuildTag)";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <!-- PLUGIN_GAME_BUILT_CL from the Game-SDK's Client\build_cl.txt. The loader needs it set
+       for PLUGIN_MAP_MIGRATED, which lets the plugin run on later game builds. -->
+  <Import Project="$(PluginSDKInclude)\..\PluginGameBuild.props"
+          Condition="Exists('$(PluginSDKInclude)\..\PluginGameBuild.props')" />
+
+</Project>

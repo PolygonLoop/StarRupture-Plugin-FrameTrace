@@ -1,0 +1,6 @@
+build/
+.vs/
+*.user
+staging/
+*.zip
+__pycache__/

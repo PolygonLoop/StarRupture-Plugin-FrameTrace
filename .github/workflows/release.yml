@@ -1,0 +1,236 @@
+# Builds StarFrameTrace on GitHub's Windows machines and publishes a GitHub Release.
+#
+# Runs by itself on every push to main that changes more than documentation.
+# Also from the Actions tab: "Build and Release" > "Run workflow" (dry_run ticked = build only).
+#
+# Version numbers come from the `version` file (X.Y.Z):
+#   - no release vX.Y.Z yet          -> releases vX.Y.Z
+#   - vX.Y.Z already released        -> releases vX.Y.Z.1, then vX.Y.Z.2, ...
+#   - bump `version` for a new line  -> e.g. 1.0.1 releases v1.0.1
+# A version lower than the newest release is refused (the mod loader's auto-updater would never
+# offer it). The mod loader compares up to four numbers, so v1.0.3.1 counts as newer than v1.0.3.
+#
+# Each release carries:
+#   StarFrameTrace-Client-<tag>.zip     Plugins\StarFrameTrace.dll + .json + .pdb
+#   StarFrameTrace-Client.dll           the DLL alone (what the auto-updater downloads)
+#   StarFrameTrace-client-manifest.json what the auto-updater reads
+#   frametrace_report.py                    the report script (runs on your own machine)
+#   frametrace_sidecar.py                   GPU and VM numbers for the overlay (runs on your own machine)
+# The .json in the ZIP points the mod loader's auto-updater at the latest release's manifest.
+#
+# The build steps and file layout follow the StarRupture Plugin SDK's own release workflow
+# (.github/workflows/plugin-release.yml at the SDK tag below); only the version numbering differs.
+
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and package only: no GitHub release'
+        type: boolean
+        default: true
+
+# One run at a time, so two quick pushes can't pick the same version number.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  PLUGIN_NAME: StarFrameTrace
+  SOLUTION: StarFrameTrace.sln
+  SDK_REPOSITORY: StarRupture-ModLoader/StarRupture-Plugin-SDK
+  SDK_REF: v1.28.0
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # A push always publishes; a manual run publishes only with dry_run unticked.
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout plugin repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Plugin SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SDK_REPOSITORY }}
+          ref: ${{ env.SDK_REF }}
+          path: plugin-sdk
+          submodules: true
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Pick the release version
+        id: tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          function Parts([string]$v) {
+            $p = @($v.TrimStart('v').Split('.') | ForEach-Object { [long]$_ })
+            while ($p.Count -lt 4) { $p += 0 }
+            return ,$p
+          }
+          function Compare-Version([string]$a, [string]$b) {
+            $x = Parts $a; $y = Parts $b
+            for ($i = 0; $i -lt 4; $i++) {
+              if ($x[$i] -lt $y[$i]) { return -1 }
+              if ($x[$i] -gt $y[$i]) { return 1 }
+            }
+            return 0
+          }
+
+          $raw = (Get-Content "$env:GITHUB_WORKSPACE\version" -Raw).Trim()
+          if ($raw -notmatch '^\d+\.\d+\.\d+$') { throw "version file holds '$raw'; it must be X.Y.Z, for example 1.0.3" }
+          $base = "v$raw"
+
+          $tags = @(gh release list --limit 1000 --json tagName | ConvertFrom-Json |
+            Select-Object -ExpandProperty tagName |
+            Where-Object { $_ -match '^v\d+\.\d+\.\d+(\.\d+)?$' })
+
+          $newest = $null
+          foreach ($t in $tags) { if ($newest -eq $null -or (Compare-Version $t $newest) -gt 0) { $newest = $t } }
+          Write-Host "Newest release: $(if ($newest) { $newest } else { '<none>' })"
+
+          # Releases of this version line: vX.Y.Z and vX.Y.Z.N
+          $escaped = [regex]::Escape($base)
+          $line = @($tags | Where-Object { $_ -match "^$escaped(\.\d+)?$" })
+          if ($line.Count -eq 0) {
+            $tag = $base
+          } else {
+            $highest = ($line | ForEach-Object { (Parts $_)[3] } | Measure-Object -Maximum).Maximum
+            $tag = "$base.$([long]$highest + 1)"
+          }
+
+          if ($newest -and (Compare-Version $tag $newest) -le 0) {
+            throw "Would release $tag, which is not newer than $newest. Raise the version file above $newest."
+          }
+
+          Write-Host "Release tag: $tag"
+          "TAG=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build plugin (Client Release)
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.TAG }}
+        run: |
+          msbuild "$env:SOLUTION" `
+            /p:Configuration="Client Release" `
+            /p:Platform=x64 `
+            /p:PostBuildEventUseInBuild=false `
+            /p:ModLoaderBuildTag="$env:TAG" `
+            /p:GameSDKRoot="$env:GITHUB_WORKSPACE\plugin-sdk\StarRupture SDK" `
+            /p:PluginSDKInclude="$env:GITHUB_WORKSPACE\plugin-sdk\include" `
+            /m `
+            /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed (exit $LASTEXITCODE)" }
+
+      - name: Package release files
+        id: assets
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.TAG }}
+        run: |
+          $tag  = $env:TAG
+          $repo = "${{ github.repository }}"
+          $ws   = $env:GITHUB_WORKSPACE
+          $name = $env:PLUGIN_NAME
+
+          # Interface range for the manifest. This plugin sets no PLUGIN_NEEDS_INTERFACE and fills
+          # PluginInfo with PLUGIN_DECLARED_INTERFACE, so it needs the SDK's baseline.
+          if (Select-String -Path "$ws\src\*", "$ws\*.props" -Pattern 'PLUGIN_NEEDS_INTERFACE' -Quiet) {
+            throw "PLUGIN_NEEDS_INTERFACE is now set in this project; teach this step to read it (see the SDK's plugin-release.yml)."
+          }
+          $header = Get-Content "$ws\plugin-sdk\include\plugin_interface.h" -Raw
+          $mBase = [regex]::Match($header, '#define\s+PLUGIN_INTERFACE_BASELINE\s+(\d+)')
+          $mMax  = [regex]::Match($header, '#define\s+PLUGIN_INTERFACE_VERSION_MAX\s+(\d+)')
+          if (-not $mBase.Success -or -not $mMax.Success) { throw "Could not read the interface range from plugin_interface.h" }
+          $ifaceMin = [int]$mBase.Groups[1].Value
+          $ifaceMax = [int]$mMax.Groups[1].Value
+          Write-Host "Interface range: [$ifaceMin, $ifaceMax]"
+
+          # Player-facing notes: one change per line in UPDATE_NOTES.txt.
+          $noteLines = @()
+          if (Test-Path "$ws\UPDATE_NOTES.txt") {
+            $noteLines = @(Get-Content "$ws\UPDATE_NOTES.txt" | ForEach-Object { ($_.Trim() -replace '^[-*](\s+|$)', '') } | Where-Object { $_ })
+          }
+
+          $dllSrc = "$ws\build\Client Release\Plugins\$name.dll"
+          if (-not (Test-Path $dllSrc)) { throw "Built DLL not found at $dllSrc" }
+          Copy-Item $dllSrc "$ws\$name-Client.dll"
+
+          # Update manifest: read by the mod loader's auto-updater.
+          $manifest = [ordered]@{
+            plugin_name           = $name
+            version               = $tag
+            interface_version_min = $ifaceMin
+            interface_version_max = $ifaceMax
+            download_url          = "https://github.com/$repo/releases/download/$tag/$name-Client.dll"
+          }
+          if ($noteLines.Count -gt 0) { $manifest["notes"] = $noteLines -join "`n" }
+          $manifest | ConvertTo-Json -Depth 1 | Out-File "$ws\$name-client-manifest.json" -Encoding utf8NoBOM
+          Get-Content "$ws\$name-client-manifest.json"
+
+          # Sidecar next to the DLL: tells the auto-updater where to look.
+          $sidecar = [ordered]@{
+            manifest_url = "https://github.com/$repo/releases/latest/download/$name-client-manifest.json"
+          }
+
+          # ZIP: Plugins\<name>.dll + .json + .pdb, extracted into the ModLoader folder.
+          $staging = "$ws\staging\Plugins"
+          New-Item -ItemType Directory -Force $staging | Out-Null
+          Copy-Item $dllSrc "$staging\$name.dll"
+          $sidecar | ConvertTo-Json -Depth 1 | Out-File "$staging\$name.json" -Encoding utf8NoBOM
+          $pdbSrc = [System.IO.Path]::ChangeExtension($dllSrc, ".pdb")
+          if (Test-Path $pdbSrc) { Copy-Item $pdbSrc "$staging\$name.pdb" }
+          Compress-Archive -Path "$ws\staging\*" -DestinationPath "$ws\$name-Client-$tag.zip"
+
+          # The scripts run on the player's own machine, not in the game: separate assets.
+          Copy-Item "$ws\tools\frametrace_report.py" "$ws\frametrace_report.py"
+          Copy-Item "$ws\tools\frametrace_sidecar.py" "$ws\frametrace_sidecar.py"
+          $files = @("$ws\$name-Client-$tag.zip", "$ws\$name-Client.dll", "$ws\$name-client-manifest.json", "$ws\frametrace_report.py", "$ws\frametrace_sidecar.py")
+          $delim = "EOF_" + [guid]::NewGuid().ToString('N')
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "files<<$delim`n$($files -join "`n")`n$delim"
+
+      - name: Dry run, keep the files as a download on this run
+        if: env.DRY_RUN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files-${{ steps.tag.outputs.TAG }}
+          path: ${{ steps.assets.outputs.files }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: env.DRY_RUN != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.TAG }}
+          FILES: ${{ steps.assets.outputs.files }}
+        run: |
+          $assets = @($env:FILES -split "`n" | Where-Object { $_ })
+          $notesArgs = @()
+          $notesFile = "$env:GITHUB_WORKSPACE\UPDATE_NOTES.txt"
+          if ((Test-Path $notesFile) -and (Get-Content $notesFile | Where-Object { $_.Trim() })) {
+            $notesArgs = @("--notes-file", $notesFile)
+          }
+          # --latest: the ZIP's .json follows "latest", so this release must be it.
+          gh release create $env:TAG @assets `
+            --title "$env:PLUGIN_NAME $env:TAG" `
+            --target "${{ github.sha }}" `
+            --latest `
+            @notesArgs `
+            --generate-notes
